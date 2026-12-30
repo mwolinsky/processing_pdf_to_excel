@@ -364,6 +364,18 @@ def generate_excel(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
     
     return excel_path, excel_filename
 
+def agregar_flete(resumen_df, flete):
+    """Suma el flete (USD, sin IVA) debajo del total de la cotización de Tango."""
+    iva_flete = round(flete * 0.21, 4)
+    total = resumen_df.loc[resumen_df["Concepto"] == "Total", "Importe"].iloc[0]
+    extra = pd.DataFrame({
+        "Concepto": ["Flete", "IVA flete 21%", "Total"],
+        "Importe": [flete, iva_flete, round(total + flete + iva_flete, 4)]
+    })
+    # Con flete, el total de Tango pasa a ser un subtotal y el total final incluye el flete
+    base = resumen_df.replace({"Concepto": {"Subtotal": "Neto", "Total": "Subtotal"}})
+    return pd.concat([base, extra], ignore_index=True)
+
 def generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
     # Create PDF file in our tmp directory
     pdf_filename = f"temp_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.pdf"
@@ -376,6 +388,9 @@ def generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
     rows_per_page = 30  # Aumentado para más items por página0
     total_rows = len(df_result)
     total_pages = -(-total_rows // rows_per_page)  # Ceiling division
+    # Si la última hoja tiene demasiados renglones, los totales van en una hoja aparte
+    if total_rows - (total_pages - 1) * rows_per_page > 22:
+        total_pages += 1
     
     # Create PDF with matplotlib - multiple pages approach
     with PdfPages(pdf_path) as pdf:
@@ -417,10 +432,12 @@ def generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
                        horizontalalignment='right', fontsize=10, color='white')
             
             # Table setup
-            table_y = 9.2
+            table_y = 9.9
             
             # Draw table headers
             for i, (header, start, width) in enumerate(zip(headers, col_starts, col_widths)):
+                if page * rows_per_page >= total_rows:
+                    break
                 rect = patches.Rectangle((start, table_y), width, header_height, 
                                        facecolor='#14324B', edgecolor='black', linewidth=1)
                 ax.add_patch(rect)
@@ -430,6 +447,7 @@ def generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
             # Calculate row range for this page
             start_row = page * rows_per_page
             end_row = min((page + 1) * rows_per_page, total_rows)
+            start_row = min(start_row, end_row)
             
             # Draw table data
             for idx, row_data in enumerate(df_result.values[start_row:end_row]):
@@ -461,13 +479,26 @@ def generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha):
                 
                 ax.text(7.0, totals_y + 0.5, 'TOTALES', fontsize=12, weight='bold')
                 
+                # Los totales van resaltados: el final en banda oscura, el intermedio en celeste suave
+                y = totals_y
                 for i, (concepto, importe) in enumerate(resumen_df.values):
-                    y = totals_y - (i * 0.25)
-                    ax.text(6.5, y, f'{concepto}:', fontsize=9, weight='bold')
-                    ax.text(9.5, y, f'${importe:,.2f} USD', fontsize=9, ha='right', weight='bold')
+                    es_final = i == len(resumen_df) - 1
+                    es_total = concepto == "Subtotal" and i > 0
+                    color, tamano = 'black', 9
+                    if es_final or es_total:
+                        alto = 0.42 if es_final else 0.32
+                        y -= (alto - 0.25) / 2
+                        ax.add_patch(patches.Rectangle(
+                            (3.4, y - alto / 2), 6.3, alto, linewidth=0,
+                            facecolor='#14324B' if es_final else '#DCEAF7'))
+                        color, tamano = ('white', 12) if es_final else ('#14324B', 10.5)
+                    etiqueta = concepto.upper() if es_final else concepto
+                    ax.text(3.6, y, f'{etiqueta}:', fontsize=tamano, weight='bold', color=color, va='center')
+                    ax.text(9.5, y, f'${importe:,.2f} USD', fontsize=tamano, weight='bold', color=color, ha='right', va='center')
+                    y -= 0.25 if not es_total else 0.3
                 
                 # Conditions
-                cond_y = totals_y - 1.8
+                cond_y = y - 0.5
                 conditions = [
                     "Condiciones comerciales:",
                     "• Validez de la presente cotización: 3 días corridos.",
@@ -512,6 +543,13 @@ def upload_file():
         nro_cotizacion = request.form.get('nro_cotizacion', '')
         fecha = request.form.get('fecha', '')
         
+        try:
+            flete = float(request.form.get('flete') or 0)
+        except ValueError:
+            return 'El flete tiene que ser un número en USD', 400
+        if not 0 <= flete < float('inf'):
+            return 'El flete no puede ser negativo', 400
+        
         # Create a unique filename
         filename = secure_filename(file.filename)
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
@@ -519,6 +557,9 @@ def upload_file():
         
         # Process PDF
         df_result, resumen_df = process_pdf(filepath)
+        
+        if flete > 0:
+            resumen_df = agregar_flete(resumen_df, flete)
         
         # Generate PDF only
         pdf_path, pdf_filename = generate_pdf(df_result, resumen_df, razon_social, nro_cotizacion, fecha)
